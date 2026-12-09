@@ -1,0 +1,203 @@
+<!doctype html>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none';script-src 'unsafe-inline';style-src 'unsafe-inline'">
+<title>KeyVault</title>
+<style>
+:root{color-scheme:light dark}
+body{font:16px Arial,sans-serif;margin:0;padding:16px 16px 70px;text-align:center}
+nav{text-align:right}button,input,select{font:inherit;padding:8px 14px;margin:4px}
+h1{font-size:52px;font-weight:400;margin:10vh 0 20px}
+#q{width:min(520px,92%);border-radius:30px;border:1px solid #888;padding:14px 22px}
+.box{border:1px solid #8886;border-radius:10px;padding:14px;max-width:460px;margin:8px 0 8px auto;text-align:left}
+#out{overflow-x:auto;margin-top:20px}table{margin:auto;border-collapse:collapse;text-align:left}
+th,td{border:1px solid #8886;padding:8px 12px;white-space:pre-wrap}
+footer{position:fixed;bottom:0;left:0;right:0;padding:12px;background:Canvas;border-top:1px solid #8884;font-size:14px}
+</style>
+<nav><button id="bImp">Import CSV</button><button id="bOpen">Open .bin</button><button id="bLock">✕ Close file</button></nav>
+<div class="box" id="imp" hidden>
+ <input type="file" id="csv" accept=".csv"><br>
+ Company name <input id="name"><br>
+ Search column <select id="col"></select><br>
+ Password <input type="password" id="p1"><br>
+ Repeat password <input type="password" id="p2"><br>
+ <button id="build">Create database</button>
+</div>
+<div class="box" id="unlock" hidden><input type="file" id="bin" accept=".bin"><br>
+ <input type="password" id="pw" placeholder="Password"><button id="go">Unlock</button></div>
+<h1 id="title">KeyVault</h1>
+<input id="q" placeholder="Search" autocomplete="off"><button id="bFind">🔍 Search</button><button id="bClear">✕ Clear</button>
+<div>Show results <select id="view"><option value="h">Horizontally</option><option value="v">Vertically</option></select>
+<label><input type="checkbox" id="all"> View whole table</label></div>
+<div id="pager" hidden><button id="prev">Previous</button><span id="page"></span><button id="next">Next</button></div>
+<p id="msg"></p><div id="out"></div>
+<footer id="foot">No database open</footer>
+<script>
+const $=i=>document.getElementById(i), enc=new TextEncoder(), dec=new TextDecoder();
+const say=t=>$('msg').textContent=t, norm=s=>s.trim().normalize('NFC').toLowerCase();
+let db=null, row=null, text='', page=0, turn=0;
+const BIG='File too large. The maximum is 400 MB and 2 million rows.';
+function tooBig(){text='';$('csv').value='';$('col').replaceChildren();alert(BIG);throw Error(BIG)}
+
+async function keys(pw,salt){
+ const base=await crypto.subtle.importKey('raw',enc.encode(pw),'PBKDF2',false,['deriveBits']);
+ const b=await crypto.subtle.deriveBits({name:'PBKDF2',hash:'SHA-256',salt,iterations:600000},base,512);
+ return {aes:await crypto.subtle.importKey('raw',b.slice(0,32),'AES-GCM',false,['encrypt','decrypt']),
+  mac:await crypto.subtle.importKey('raw',b.slice(32),{name:'HMAC',hash:'SHA-256'},false,['sign'])};
+}
+const hash=async(k,s)=>new Uint32Array(await crypto.subtle.sign('HMAC',k.mac,enc.encode(s)),0,3);
+const mix=x=>{x=Math.imul(x^(x>>>16),0x85ebca6b);x=Math.imul(x^(x>>>13),0xc2b2ae35);return(x^(x>>>16))>>>0};
+const slotOf=(h,seed,n)=>mix((h[1]^mix(seed))+Math.imul(h[2],seed|1))%n;
+async function seal(k,data,aad){
+ const iv=crypto.getRandomValues(new Uint8Array(12));
+ const c=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:enc.encode(aad)},k.aes,data);
+ const out=new Uint8Array(12+c.byteLength);out.set(iv);out.set(new Uint8Array(c),12);return out;
+}
+const unseal=(k,b,aad)=>crypto.subtle.decrypt({name:'AES-GCM',iv:b.subarray(0,12),additionalData:enc.encode(aad)},k.aes,b.subarray(12));
+const sha=async blob=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await blob.arrayBuffer()))).join();
+
+function parse(t){
+ const rows=[];let r=[],f='',quoted=false;
+ for(let i=0;i<t.length;i++){const c=t[i];
+  if(quoted){if(c!='"')f+=c;else if(t[i+1]=='"'){f+='"';i++}else quoted=false}
+  else if(c=='"'&&!f)quoted=true;
+  else if(c==','){r.push(f);f=''}
+  else if(c=='\n'||c=='\r'){if(c=='\r'&&t[i+1]=='\n')i++;r.push(f);if(r.length>1||r[0])rows.push(r);r=[];f=''}
+  else f+=c}
+ if(quoted)throw Error('The CSV has an unclosed quote');
+ if(f||r.length){r.push(f);rows.push(r)}
+ return rows;
+}
+
+async function build(){
+ const pw=$('p1').value;
+ if(!text)throw Error('Choose a CSV first');
+ if(pw.length<12)throw Error('Use a password of at least 12 characters');
+ if(pw!=$('p2').value)throw Error('The passwords do not match');
+ say('Reading CSV…');
+ const rows=parse(text), head=rows.shift(), col=+$('col').value, n=rows.length;
+ if(!n)throw Error('The CSV has no data rows');
+ if(n>2000000)tooBig();
+ const salt=crypto.getRandomValues(new Uint8Array(16)), k=await keys(pw,salt);
+ const seen=new Set(), hs=[];
+ for(let i=0;i<n;i++){
+  const r=rows[i];
+  if(r.length!=head.length)throw Error(`Data row ${i+1} has the wrong number of columns`);
+  const key=norm(r[col]);
+  if(!key)throw Error(`Data row ${i+1} has an empty key`);
+  if(seen.has(key))throw Error(`Duplicate key (capitals are ignored): ${r[col]}`);
+  seen.add(key);hs.push(hash(k,key));
+  if(i%2000==1999){await Promise.all(hs.slice(i-1999));say(`Hashing ${i+1} of ${n}`)}
+ }
+ const h=await Promise.all(hs), m=Math.floor(n/3)+1;
+ const buckets=Array.from({length:m},()=>[]);
+ h.forEach((x,i)=>buckets[x[0]%m].push(i));
+ const disp=new Int32Array(m), slots=new Int32Array(n).fill(-1);
+ let free=0;say('Building the perfect hash…');await new Promise(r=>setTimeout(r,30));
+ for(const b of [...buckets.keys()].sort((a,b)=>buckets[b].length-buckets[a].length)){
+  const g=buckets[b];
+  if(g.length>1){
+   let seed=0,pos;
+   do{if(++seed>5e7)throw Error('Could not build the hash. Try again.');pos=g.map(i=>slotOf(h[i],seed,n))}
+   while(new Set(pos).size<g.length||pos.some(p=>slots[p]>=0));
+   disp[b]=seed;pos.forEach((p,j)=>slots[p]=g[j]);
+  }else if(g.length){while(slots[free]>=0)free++;slots[free]=g[0];disp[b]=-free-1}
+ }
+ const off=new Float64Array(n+1), recs=[];
+ for(let s=0;s<n;s++){
+  const r=rows[slots[s]], c=await seal(k,enc.encode(JSON.stringify([norm(r[col]),r])),'r'+s);
+  recs.push(c);off[s+1]=off[s]+c.length;
+  if(s%5000==0)say(`Encrypting ${s} of ${n}`);
+ }
+ const index=new Blob([disp,off]);
+ const secret=await seal(k,enc.encode(JSON.stringify({head,n,m,index:await sha(index),created:new Date().toISOString(),name:$('name').value.trim()||'KeyVault'})),'meta');
+ const len=new Uint32Array([secret.length]);
+ const file=new File([enc.encode('KVB2'),salt,len,secret,index,...recs],
+  $('csv').files[0].name.replace(/\.csv$/i,'')+'.bin');
+ const a=document.createElement('a');a.href=URL.createObjectURL(file);a.download=file.name;a.click();
+ await open(file,pw);
+ text='';$('csv').value=$('p1').value=$('p2').value='';$('imp').hidden=true;
+ say(`${file.name} database ready. Check it is in Downloads, back it up, then you can remove the CSV.`);
+}
+
+async function open(file,pw){
+ lock();say('Unlocking…');
+ const top=new Uint8Array(await file.slice(0,24).arrayBuffer());
+ if(dec.decode(top.subarray(0,4))!='KVB2')throw Error('This is not a KeyVault .bin file');
+ const k=await keys(pw,top.slice(4,20)), len=new DataView(top.buffer).getUint32(20,true);
+ let meta;
+ try{meta=JSON.parse(dec.decode(await unseal(k,new Uint8Array(await file.slice(24,24+len).arrayBuffer()),'meta')))}
+ catch{throw Error('Wrong password, or the file has been changed')}
+ const d=24+len, o=d+4*meta.m, data=o+8*(meta.n+1);
+ if(await sha(file.slice(d,data))!=meta.index)throw Error('The file is damaged or has been changed');
+ db={file,k,meta,d,o,data};
+ $('title').textContent=document.title=meta.name;
+ $('foot').textContent=`${file.name} ready. ${meta.n.toLocaleString()} records. Created ${new Date(meta.created).toLocaleString('en-NZ')}`;
+ say('');$('q').focus();
+}
+
+async function find(){
+ if(!db)return say('Open a .bin file first');
+ const {file,k,meta,d,o,data}=db, key=norm($('q').value);
+ turn++;$('all').checked=false;$('pager').hidden=true;
+ row=null;draw();if(!key)return;
+ const mine=turn, h=await hash(k,key), read=async(a,b)=>file.slice(a,b).arrayBuffer();
+ const at=d+4*(h[0]%meta.m), v=new Int32Array(await read(at,at+4))[0];
+ const s=v<0?-v-1:slotOf(h,v,meta.n);
+ const [a,b]=new Float64Array(await read(o+8*s,o+8*s+16));
+ const [stored,r]=JSON.parse(dec.decode(await unseal(k,new Uint8Array(await read(data+a,data+b)),'r'+s)));
+ if(db?.file!==file||mine!=turn)return;
+ if(stored==key)row=r;
+ say(row?'Yes, found':'No, not in the database');draw();
+}
+
+function draw(){
+ $('out').replaceChildren();if(!row)return;
+ const t=document.createElement('table'), head=db.meta.head;
+ const cell=(tr,tag,x)=>tr.appendChild(document.createElement(tag)).textContent=x;
+ if($('view').value=='h')[[head,'th'],[row,'td']].forEach(([list,tag])=>{const tr=t.insertRow();list.forEach(x=>cell(tr,tag,x))});
+ else head.forEach((name,i)=>{const tr=t.insertRow();cell(tr,'th',name);cell(tr,'td',row[i])});
+ $('out').append(t);
+}
+async function showAll(){
+ const mine=++turn, cur=db;
+ $('pager').hidden=!($('all').checked&&cur);
+ if(!$('all').checked){say('');return draw()}
+ $('out').replaceChildren();if(!cur)return say('Open a .bin file first');
+ const {file,k,meta,o,data}=cur, from=page*100, to=Math.min(from+100,meta.n), rows=[];
+ for(let s=from;s<to;s++){
+  const [a,b]=new Float64Array(await file.slice(o+8*s,o+8*s+16).arrayBuffer());
+  rows.push(JSON.parse(dec.decode(await unseal(k,new Uint8Array(await file.slice(data+a,data+b).arrayBuffer()),'r'+s)))[1]);
+ }
+ if(mine!=turn||db!=cur)return;
+ const t=document.createElement('table');
+ [meta.head,...rows].forEach((list,i)=>{const tr=t.insertRow();list.forEach(x=>tr.appendChild(document.createElement(i?'td':'th')).textContent=x)});
+ $('out').replaceChildren(t);say('');
+ $('page').textContent=`Rows ${from+1} to ${to} of ${meta.n}`;
+ $('prev').disabled=!page;$('next').disabled=to>=meta.n;
+}
+function lock(){db=row=null;page=0;turn++;text='';$('all').checked=false;$('pager').hidden=true;
+ $('bin').value=$('pw').value=$('csv').value=$('p1').value=$('p2').value='';$('col').replaceChildren();draw();$('q').value='';say('');$('title').textContent=document.title='KeyVault';$('foot').textContent='No database open'}
+const run=f=>async()=>{try{await f()}catch(e){say(e.message||'The file could not be read')}};
+$('bImp').onclick=()=>{$('imp').hidden=!$('imp').hidden;$('unlock').hidden=true};
+$('bOpen').onclick=()=>{$('unlock').hidden=!$('unlock').hidden;$('imp').hidden=true};
+$('bLock').onclick=lock;
+$('view').onchange=()=>{if(!$('all').checked)draw()};
+$('all').onchange=run(async()=>{page=0;await showAll()});
+$('prev').onclick=run(async()=>{page--;await showAll()});
+$('next').onclick=run(async()=>{page++;await showAll()});
+$('csv').onchange=run(async()=>{
+ text='';const f=$('csv').files[0];if(!f)return;
+ if(f.size>400e6)tooBig();
+ text=new TextDecoder('utf-8',{fatal:true}).decode(await f.arrayBuffer());
+ if(parse(text).length-1>2000000)tooBig();
+ const end=text.search(/[\r\n]/);
+ $('col').replaceChildren(...parse(end<0?text:text.slice(0,end))[0].map((c,i)=>new Option(c,i)));
+});
+$('build').onclick=run(async()=>{$('build').disabled=true;try{await build()}finally{$('build').disabled=false}});
+$('go').onclick=run(async()=>{const f=$('bin').files[0];if(!f)throw Error('Choose a .bin file');await open(f,$('pw').value);$('pw').value='';$('unlock').hidden=true});
+$('bFind').onclick=run(find);
+function clearSearch(){turn++;row=null;page=0;$('q').value='';$('all').checked=false;$('pager').hidden=true;draw();say('');$('q').focus()}
+$('bClear').onclick=clearSearch;
+document.addEventListener('keydown',e=>{if(e.key=='Escape')clearSearch()});
+$('q').onkeydown=e=>{if(e.key=='Enter')run(find)()};
+</script>
